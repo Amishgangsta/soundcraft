@@ -143,3 +143,88 @@ fn a_model_outside_the_automation_read_roots_is_not_read() {
     let folder = models::model_dir(&models_dir, models::find(models::DEFAULT_MODEL).unwrap());
     assert!(err.contains(&folder.display().to_string()), "refused for the model's files: {err}");
 }
+
+/// The session's kept words for `clip`, as `transcript.list` reports them.
+fn kept(e: &mut Engine, clip: ClipId) -> Value {
+    e.execute("transcript.list", &json!({"clip": clip.0})).unwrap()
+}
+
+#[test]
+fn transcribed_words_are_kept_and_follow_their_clip() {
+    let (mut e, id) = engine_with_clip(0);
+    assert!(words(&kept(&mut e, id)).is_empty(), "nothing kept before transcribing");
+    let heard = words(&e.execute("transcript.clips", &json!({"clip": id.0})).unwrap());
+    assert_eq!(words(&kept(&mut e, id)), heard, "kept as heard");
+    // moving the clip moves its words with it
+    e.execute("edit.move_clips", &json!({"clips": [id.0], "by": RATE})).unwrap();
+    let moved = words(&kept(&mut e, id));
+    assert_eq!(moved.len(), heard.len());
+    for (a, b) in heard.iter().zip(&moved) {
+        assert_eq!((b.0.as_str(), b.1 - a.1), (a.0.as_str(), i64::from(RATE)));
+    }
+    // undo takes the words away again
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(words(&kept(&mut e, id)).is_empty(), "undone");
+}
+
+#[test]
+fn transcribing_again_replaces_the_words_and_clearing_removes_them() {
+    let (mut e, id) = engine_with_clip(0);
+    e.execute("transcript.clips", &json!({"clip": id.0})).unwrap();
+    let once = words(&kept(&mut e, id));
+    e.execute("transcript.clips", &json!({"clip": id.0})).unwrap();
+    assert_eq!(words(&kept(&mut e, id)), once, "not doubled");
+    let listed = kept(&mut e, id);
+    let clip = e.session().find_clip(id).map(|(_, c)| c.range()).unwrap();
+    let parts = listed["clips"][0]["transcribed"].as_array().cloned().unwrap_or_default();
+    assert!(!parts.is_empty() && parts.iter().all(|p| clip.start <= p["start"].as_i64().unwrap() && p["end"].as_i64().unwrap() <= clip.end));
+    let cleared = e.execute("transcript.clear", &json!({"clip": id.0})).unwrap();
+    assert_eq!(cleared["removed_words"].as_u64(), Some(once.len() as u64));
+    let after = kept(&mut e, id);
+    assert!(words(&after).is_empty() && after["clips"][0]["transcribed"].as_array().is_some_and(Vec::is_empty));
+}
+
+#[test]
+fn a_trimmed_clip_shows_only_the_words_inside_it_and_other_clips_keep_theirs() {
+    let (mut e, id) = engine_with_clip(0);
+    e.execute("transcript.clips", &json!({"clip": id.0})).unwrap();
+    let all = words(&kept(&mut e, id));
+    // a copy of the same audio further on, then the original cut down to its first second
+    let s = e.session_mut();
+    let track = s.find_clip(id).map(|(t, _)| t).unwrap();
+    let copy = s.new_clip_id();
+    crate::edit::place_clip(s, track, Clip::audio(copy, "again", SourceId(7), 0, 4 * i64::from(RATE), 2 * i64::from(RATE)));
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": RATE})).unwrap();
+    let short = words(&kept(&mut e, id));
+    assert!(short.len() < all.len() && short.iter().all(|w| w.2 <= i64::from(RATE)), "{short:?}");
+    assert_eq!(words(&kept(&mut e, copy)).len(), all.len(), "the copy plays all of it");
+    // clearing the short clip leaves the copy the words outside it
+    e.execute("transcript.clear", &json!({"clip": id.0})).unwrap();
+    assert_eq!(words(&kept(&mut e, copy)).len(), all.len() - short.len());
+}
+
+#[test]
+fn kept_words_survive_save_and_open() {
+    let (mut e, id) = engine_with_clip(0);
+    let frames = 2 * u64::from(RATE);
+    e.session_mut().sources.push(soundcraft_model::Source {
+        id: SourceId(7),
+        name: "line".into(),
+        path: "line.wav".into(),
+        channels: 1,
+        frames,
+        sample_rate: RATE,
+        format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
+        time_reference: 0,
+        unsaved: false,
+    });
+    e.execute("transcript.clips", &json!({"clip": id.0})).unwrap();
+    let text = e.session().to_json().unwrap();
+    let back = Session::from_json(&text).unwrap();
+    assert_eq!(back.transcripts, e.session().transcripts);
+    assert!(!back.transcripts.is_empty());
+}

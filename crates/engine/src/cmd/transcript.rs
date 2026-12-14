@@ -6,14 +6,17 @@
 //! `transcript.models` reports: running the command is the consent. Without the `whisper` feature
 //! the commands still list the catalogue and say that this build cannot transcribe.
 //!
-//! This first step returns the words; it does not store them in the session yet.
+//! `transcript.clips` keeps the words in the session (`Session::transcripts`), timed in each
+//! clip's audio source, so they are saved with it and stay on the audio when a clip moves.
+//! `transcript.list` reads them back on the timeline; `transcript.clear` removes them.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft_asr::transcribe::{self as asr, Options, Transcriber, models};
 use serde_json::{Value, json};
-use soundcraft_model::{ClipContent, ClipId};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, Transcript, TranscriptSpan, TranscriptWord};
+use soundcraft_time::Samples;
 
 use super::{CommandSpec, always, bad, clip_ids_param, str_param};
 use crate::{Engine, Result, cmd};
@@ -48,13 +51,31 @@ pub fn specs() -> Vec<CommandSpec> {
             remove_model
         ),
         cmd!(
-            query "transcript.clips",
+            "transcript.clips",
             "Transcribe Clips",
             [],
             None,
-            "{clips?: [ids], clip?: id, model?: 'whisper-base', language?: 'en'} (default: the selected clips) — the words spoken in each audio clip as heard (gain and fades applied), with start and end in session samples; changes nothing",
+            "{clips?: [ids], clip?: id, model?: 'whisper-base', language?: 'en'} (default: the selected clips) — the words spoken in each audio clip as heard (gain and fades applied), with start and end in session samples; keeps them with the session in place of earlier words for the same audio (undoable)",
             always,
             transcribe_clips
+        ),
+        cmd!(
+            query "transcript.list",
+            "Clip Transcripts",
+            [],
+            None,
+            "{clips?: [ids], clip?: id} (default: the selected clips) — the kept words of each audio clip, start and end in session samples, and `transcribed`: the parts of the clip that were transcribed (a part with no words had no speech)",
+            always,
+            list_transcripts
+        ),
+        cmd!(
+            "transcript.clear",
+            "Clear Clip Transcripts",
+            [],
+            None,
+            "{clips?: [ids], clip?: id} (default: the selected clips) — removes the kept words of each clip's audio (undoable); other clips of the same source keep words outside it",
+            always,
+            clear_transcripts
         ),
     ]
 }
@@ -176,6 +197,7 @@ fn transcribe_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let rate = s.sample_rate.hz();
     let mut out = Vec::new();
+    let mut heard = Vec::new();
     for id in ids {
         let Some((track, clip)) = s.find_clip(id) else {
             return Err(bad(cmd, format!("no clip {}", id.0)));
@@ -205,8 +227,163 @@ fn transcribe_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             .map(|w| json!({"text": w.text, "start": at(w.start), "end": at(w.end), "confidence": w.confidence, "speaker": w.speaker}))
             .collect();
         out.push(json!({"clip": id.0, "track": track.0, "language": words.language, "speakers": words.speakers.len(), "words": list}));
+        if let Some((source, window)) = source_window(clip) {
+            let kept = words
+                .words
+                .iter()
+                .map(|w| TranscriptWord {
+                    start: to_source(clip, at(w.start)),
+                    end: to_source(clip, at(w.end)),
+                    text: w.text.trim().to_string(),
+                    confidence: w.confidence,
+                    speaker: w.speaker.unwrap_or(0),
+                })
+                .collect();
+            heard.push((source, window, words.language.clone(), kept));
+        }
     }
-    Ok(json!({"model": t.id(), "clips": out}))
+    let model = t.id().to_string();
+    let s = e.session_mut();
+    for (source, window, language, words) in heard {
+        keep(s, source, window, TranscriptSpan { start: window.0, end: window.1, model: model.clone(), language }, words);
+    }
+    Ok(json!({"model": model, "clips": out}))
+}
+
+/// The audio source of an audio clip and the stretch of it the clip plays: `start..end` in
+/// source samples.
+fn source_window(clip: &Clip) -> Option<(SourceId, (Samples, Samples))> {
+    let ClipContent::Audio { source, offset } = clip.content else { return None };
+    Some((source, (offset, to_source(clip, clip.end()).max(offset + 1))))
+}
+
+/// The clip's stretch, or 1 when it holds none that can be used (as the mixer reads it).
+fn stretch(clip: &Clip) -> f64 {
+    if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 }
+}
+
+/// A timeline position inside `clip` as a position in its source (the mixer plays
+/// `offset + (at - start) / stretch`).
+fn to_source(clip: &Clip, at: Samples) -> Samples {
+    clip.source_offset().saturating_add(((at - clip.start) as f64 / stretch(clip)).round() as Samples)
+}
+
+/// A source position as a timeline position for `clip`.
+fn to_timeline(clip: &Clip, at: Samples) -> Samples {
+    clip.start.saturating_add(((at - clip.source_offset()) as f64 * stretch(clip)).round() as Samples)
+}
+
+/// Cut `window` (source samples) out of the source's transcript: words that touch it and the
+/// spans' parts inside it go; spans around it keep their model and language.
+fn cut(t: &mut Transcript, (start, end): (Samples, Samples)) {
+    t.words.retain(|w| w.end <= start || end <= w.start);
+    t.spans = std::mem::take(&mut t.spans)
+        .into_iter()
+        .flat_map(|sp| {
+            let before = (sp.start < start).then(|| TranscriptSpan { end: sp.end.min(start), ..sp.clone() });
+            let after = (end < sp.end).then(|| TranscriptSpan { start: sp.start.max(end), ..sp });
+            before.into_iter().chain(after)
+        })
+        .collect();
+}
+
+/// The frames of `source`, as the session lists it (unlimited when it is not listed yet).
+fn source_frames(s: &Session, source: SourceId) -> u64 {
+    s.sources.iter().find(|x| x.id == source).map_or(u64::MAX, |x| x.frames)
+}
+
+/// Put `words` heard in `span` of `source` into the session in place of what was kept there.
+fn keep(s: &mut Session, source: SourceId, window: (Samples, Samples), span: TranscriptSpan, words: Vec<TranscriptWord>) {
+    let frames = source_frames(s, source);
+    let mut t = match s.transcripts.iter().position(|t| t.source == source) {
+        Some(i) => s.transcripts.remove(i),
+        None => Transcript { source, spans: Vec::new(), words: Vec::new() },
+    };
+    cut(&mut t, window);
+    t.spans.push(span);
+    t.words.extend(words);
+    if let Some(t) = t.sanitized(frames) {
+        s.transcripts.push(t);
+    }
+}
+
+/// The selected or named clips, each an audio clip of the session.
+fn audio_clips<'a>(e: &'a Engine, cmd: &str, p: &Value) -> Result<Vec<(soundcraft_model::TrackId, &'a Clip)>> {
+    let ids: Vec<ClipId> = clip_ids_param(e, p);
+    if ids.is_empty() {
+        return Err(bad(cmd, "no clips: pass `clips`, or select audio clips"));
+    }
+    ids.into_iter()
+        .map(|id| match e.session().find_clip(id) {
+            Some((track, clip)) if matches!(clip.content, ClipContent::Audio { .. }) => Ok((track, clip)),
+            Some(_) => Err(bad(cmd, format!("clip {} has no audio", id.0))),
+            None => Err(bad(cmd, format!("no clip {}", id.0))),
+        })
+        .collect()
+}
+
+/// A kept word placed on the timeline for one clip.
+pub struct ClipWord<'a> {
+    pub start: Samples,
+    pub end: Samples,
+    pub word: &'a TranscriptWord,
+}
+
+/// The kept words `clip` plays, wholly inside it, in order, on the timeline.
+pub fn clip_words<'a>(s: &'a Session, clip: &Clip) -> Vec<ClipWord<'a>> {
+    let Some((source, (start, end))) = source_window(clip) else { return Vec::new() };
+    s.transcripts
+        .iter()
+        .filter(|t| t.source == source)
+        .flat_map(|t| &t.words)
+        .filter(|w| start <= w.start && w.end <= end)
+        .map(|word| ClipWord { start: to_timeline(clip, word.start), end: to_timeline(clip, word.end), word })
+        .collect()
+}
+
+/// The parts of `clip` that were transcribed, on the timeline, with the span each came from.
+pub fn clip_spans<'a>(s: &'a Session, clip: &Clip) -> Vec<(Samples, Samples, &'a TranscriptSpan)> {
+    let Some((source, (start, end))) = source_window(clip) else { return Vec::new() };
+    s.transcripts
+        .iter()
+        .filter(|t| t.source == source)
+        .flat_map(|t| &t.spans)
+        .filter(|sp| sp.start < end && start < sp.end)
+        .map(|sp| (to_timeline(clip, sp.start.max(start)), to_timeline(clip, sp.end.min(end)), sp))
+        .collect()
+}
+
+fn list_transcripts(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    let clips = audio_clips(e, "transcript.list", p)?;
+    let out: Vec<Value> = clips
+        .into_iter()
+        .map(|(track, clip)| {
+            let words: Vec<Value> = clip_words(s, clip)
+                .iter()
+                .map(|w| json!({"text": w.word.text, "start": w.start, "end": w.end, "confidence": w.word.confidence, "speaker": w.word.speaker}))
+                .collect();
+            let transcribed: Vec<Value> =
+                clip_spans(s, clip).iter().map(|(a, b, sp)| json!({"start": a, "end": b, "model": sp.model, "language": sp.language})).collect();
+            json!({"clip": clip.id.0, "track": track.0, "transcribed": transcribed, "words": words})
+        })
+        .collect();
+    Ok(json!({"clips": out}))
+}
+
+fn clear_transcripts(e: &mut Engine, p: &Value) -> Result<Value> {
+    let windows: Vec<(SourceId, (Samples, Samples))> =
+        audio_clips(e, "transcript.clear", p)?.into_iter().filter_map(|(_, c)| source_window(c)).collect();
+    let s = e.session_mut();
+    let before: usize = s.transcripts.iter().map(|t| t.words.len()).sum();
+    for (source, window) in windows {
+        if let Some(t) = s.transcripts.iter_mut().find(|t| t.source == source) {
+            cut(t, window);
+        }
+    }
+    s.transcripts.retain(|t| !t.spans.is_empty());
+    let after: usize = s.transcripts.iter().map(|t| t.words.len()).sum();
+    Ok(json!({"removed_words": before - after}))
 }
 
 /// Media time in ticks as samples at `rate`, rounded to the nearest sample.
